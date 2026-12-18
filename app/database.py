@@ -34,7 +34,12 @@ class Database:
 
     def _server_connection(self):
         return mysql.connector.connect(
-            host=self.host, port=self.port, user=self.user, password=self.password
+            host=self.host,
+            port=self.port,
+            user=self.user,
+            password=self.password,
+            charset="utf8mb4",
+            use_unicode=True,
         )
 
     def connect(self) -> None:
@@ -52,6 +57,8 @@ class Database:
             user=self.user,
             password=self.password,
             database=self.name,
+            charset="utf8mb4",
+            use_unicode=True,
         )
 
     def create_tables(self) -> None:
@@ -60,6 +67,15 @@ class Database:
         for statement in statements:
             if statement.strip():
                 cursor.execute(statement)
+        # Миграция: если в старой БД статус назывался "Решено", приводим к "Рассмотрено".
+        try:
+            cursor.execute(
+                "ALTER TABLE appeals MODIFY status "
+                "ENUM('Новое','В работе','Рассмотрено') NOT NULL DEFAULT 'Новое'"
+            )
+            cursor.execute("UPDATE appeals SET status='Рассмотрено' WHERE status='' OR status IS NULL")
+        except Exception:
+            pass
         cursor.close()
         self.connection.commit()
 
@@ -114,6 +130,61 @@ class AppealRepository:
         last_id = cursor.lastrowid
         cursor.close()
         return last_id
+
+    def has_data(self) -> bool:
+        row = self._fetch_one("SELECT (SELECT COUNT(*) FROM categories) + (SELECT COUNT(*) FROM executors) + (SELECT COUNT(*) FROM appeals) AS total")
+        return bool(row and row["total"] > 0)
+
+    def seed_demo_data(self) -> None:
+        """Заполняет пустую базу начальными демонстрационными данными."""
+        row = self._fetch_one("SELECT COUNT(*) AS c FROM appeals")
+        if row and row["c"] > 0:
+            return
+
+        if not self.list_categories():
+            for name in ["ЖКХ", "Благоустройство", "Дороги", "Социальная поддержка"]:
+                self.add_category(name)
+        if not self.list_executors():
+            for full_name, position in [
+                ("Иванов Иван Иванович", "Специалист"),
+                ("Петрова Ольга Сергеевна", "Ведущий специалист"),
+            ]:
+                self.add_executor(full_name, position)
+
+        categories = self.list_categories()
+        executors = self.list_executors()
+        if not categories:
+            return
+
+        from datetime import date, timedelta
+        today = date.today()
+        cat_ids = [c.id for c in categories]
+        ex_ids = [e.id for e in executors]
+
+        def cid(i: int) -> int:
+            return cat_ids[i % len(cat_ids)]
+
+        def eid(i: int | None):
+            if i is None or not ex_ids:
+                return None
+            return ex_ids[i % len(ex_ids)]
+
+        samples = [
+            Appeal(None, "Иванов Иван Петрович", "ivanov@mail.ru",
+                   "Во дворе дома не работает уличное освещение более двух недель.",
+                   cid(0), Status.IN_PROGRESS, today - timedelta(days=10), today + timedelta(days=20), eid(0)),
+            Appeal(None, "Петрова Мария Сергеевна", "+7 (999) 123-45-67",
+                   "В подъезде №2 протекает крыша, требуется ремонт.",
+                   cid(0), Status.NEW, today - timedelta(days=5), today + timedelta(days=25), None),
+            Appeal(None, "Сидоров Алексей Викторович", "sidorov@example.com",
+                   "Необходимо установить дорожный знак у пешеходного перехода.",
+                   cid(min(2, len(cat_ids)-1)), Status.NEW, today - timedelta(days=40), today - timedelta(days=10), None),
+            Appeal(None, "Козлова Елена Дмитриевна", "+7 910 555-11-22",
+                   "Прошу разъяснить порядок получения социальной выплаты.",
+                   cid(min(3, len(cat_ids)-1)), Status.DONE, today - timedelta(days=20), today + timedelta(days=10), eid(0)),
+        ]
+        for appeal in samples:
+            self.add_appeal(appeal)
 
     @staticmethod
     def _to_appeal(row: dict) -> Appeal:
